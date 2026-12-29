@@ -3,7 +3,8 @@ const http = require('http');
 const { WebSocketServer } = require('ws');
 
 const VERSION = 1;          // must match the game
-const ROOM_SIZE = 10;       // players in one match
+const TEAMS = [2, 3];       // cartel and military
+const TEAM_SIZE = 10;       // players a side
 const ROUND = 20 * 60;      // seconds
 const MAX_PLAYERS = 60;     // whole server
 const rooms = new Set();
@@ -22,30 +23,53 @@ const others = (room, me, fn) => { for (const p of room.players.values()) if (p 
 const card = (p) => ({ id: p.id, name: p.name, team: p.team, level: p.level });
 const clean = (s, n) => String(s || '').replace(/[^A-Za-z0-9 _-]/g, '').trim().slice(0, n);
 
-function findRoom() {
-  for (const r of rooms) if (r.players.size < ROOM_SIZE && (!r.ends || left(r) > 60)) return r;
-  const room = { players: new Map(), map: '', ends: 0, score: [0, 0, 0, 0] };
+// code '' is the public match; a number is a private one that only the same number reaches.
+// Of the matches with space on your side, you get the one with the most players.
+function findRoom(code, team) {
+  let best = null;
+  for (const r of rooms) {
+    if (r.code !== code) continue;
+    if (r.ends && left(r) <= (code ? 10 : 60)) continue;   // nearly over
+    const side = [...r.players.values()].filter((p) => p.team === team).length;
+    if (side >= TEAM_SIZE) { if (code) return null; else continue; }
+    if (!best || r.players.size > best.players.size) best = r;
+  }
+  if (best) return best;
+  const room = { code, players: new Map(), map: '', ends: 0, score: [0, 0, 0, 0], host: 0 };
   rooms.add(room);
   return room;
+}
+
+// One player's game runs the bots that fill the empty places: the longest-connected one
+// who is actually in the match and still sending.
+function pickHost(room) {
+  const now = Date.now();
+  let best = 0;
+  for (const p of room.players.values()) if (now - p.seen < 4000 && (!best || p.id < best)) best = p.id;
+  if (best === room.host) return;
+  room.host = best;
+  for (const p of room.players.values()) send(p.ws, { t: 'host', id: best });
 }
 
 function join(ws, hello) {
   if (hello.v !== VERSION) return send(ws, { t: 'no', why: 'UPDATE YOUR GAME' }), ws.close();
   if ([...rooms].reduce((n, r) => n + r.players.size, 0) >= MAX_PLAYERS)
     return send(ws, { t: 'no', why: 'SERVER FULL' }), ws.close();
-  const room = findRoom();
+  const team = TEAMS.includes(hello.team) ? hello.team : TEAMS[0];
+  const room = findRoom(String(hello.code || '').replace(/\D/g, '').slice(0, 6), team);
+  if (!room) return send(ws, { t: 'no', why: 'THAT TEAM IS FULL' }), ws.close();
   const taken = new Set([...room.players.values()].map((p) => p.name.toLowerCase()));
   const base = clean(hello.name, 15) || 'Player';
   let name = base;
   for (let i = 2; taken.has(name.toLowerCase()); i++) name = base.slice(0, 13) + i;
   const me = {
     ws, room, id: nextId++ % 65000 || nextId++, name,
-    team: Math.min(3, Math.max(0, hello.team | 0)),
+    team,
     level: Math.min(50, Math.max(1, hello.level | 0)),
-    lastDeath: 0, budget: 0,
+    lastDeath: 0, seen: 0,
   };
   ws.player = me;
-  send(ws, { t: 'welcome', id: me.id, name, map: room.map, left: left(room), score: room.score,
+  send(ws, { t: 'welcome', id: me.id, name, code: room.code, bots: true, host: room.host, map: room.map, left: left(room), score: room.score,
     peers: [...room.players.values()].map(card) });
   room.players.set(me.id, me);
   others(room, me, (p) => send(p.ws, { t: 'join', ...card(me) }));
@@ -63,14 +87,19 @@ function text(ws, msg) {
     send(ws, { t: 'map', map: room.map, left: left(room), score: room.score });
   } else if (msg.t === 'ev') {
     msg.from = me.id;
-    if (msg.e === 'hit') {                       // only the one who was hit needs to hear it
+    if (msg.e === 'hit' || msg.e === 'bhit') {   // only the one concerned needs to hear it
       const p = room.players.get(msg.to);
       if (p) send(p.ws, msg);
     } else if (msg.e === 'died') {
       if (Date.now() - me.lastDeath < 3000) return;
       me.lastDeath = Date.now();
       const killer = room.players.get(msg.by);
-      if (killer && killer.team !== me.team) room.score[killer.team]++;
+      const side = TEAMS.includes(msg.bt) ? msg.bt : killer && killer.team;   // bt: a bot did it
+      if (TEAMS.includes(side) && side !== me.team) room.score[side]++;
+      for (const p of room.players.values()) send(p.ws, { ...msg, score: room.score });
+    } else if (msg.e === 'bkill') {               // a bot died, or a bot killed a bot
+      if (me.id !== room.host || !TEAMS.includes(msg.team)) return;
+      room.score[msg.team]++;
       for (const p of room.players.values()) send(p.ws, { ...msg, score: room.score });
     } else others(room, me, (p) => send(p.ws, msg));
   }
@@ -80,6 +109,11 @@ function text(ws, msg) {
 function binary(ws, data) {
   const me = ws.player;
   if (!me || data.length < 1 || data.length > 1024) return;
+  if (data[0] === 1) {                             // a player moving about in the match
+    me.seen = Date.now();
+    if (!me.room.host) pickHost(me.room);
+  }
+  if (data[0] === 3 && me.id !== me.room.host) return;   // only the host speaks for the bots
   const out = Buffer.alloc(data.length + 2);
   out[0] = data[0];
   out.writeUInt16LE(me.id, 1);
@@ -109,6 +143,7 @@ wss.on('connection', (ws) => {
 });
 
 setInterval(() => { for (const ws of wss.clients) ws.count = 0; }, 1000);
+setInterval(() => { for (const room of rooms) pickHost(room); }, 500);
 setInterval(() => {
   for (const ws of wss.clients) {
     if (!ws.alive) { ws.terminate(); continue; }
