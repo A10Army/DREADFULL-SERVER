@@ -7,10 +7,18 @@ const TEAMS = [2, 3];       // cartel and military
 const TEAM_SIZE = 10;       // players a side
 const ROUND = 20 * 60;      // seconds
 const MAX_PLAYERS = 60;     // whole server
+const HOOK = process.env.DISCORD_WEBHOOK || '';   // set this on Render, never in the code
+const recent = new Map();   // name -> last time you were told, so reconnects don't spam you
 const rooms = new Set();
+const joins = [];           // the last 50 players to join, for the desktop alerts
+let joinSeq = Date.now();   // keeps counting up even after a restart
 let nextId = 1;
 
 const server = http.createServer((req, res) => {
+  if (req.url.split('?')[0] === '/joins') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(joins));
+  }
   res.writeHead(200, { 'Content-Type': 'text/plain' });
   const players = [...rooms].reduce((n, r) => n + r.players.size, 0);
   res.end(`DREADFULL server is running. Matches: ${rooms.size}, players: ${players}\n`);
@@ -20,6 +28,17 @@ const wss = new WebSocketServer({ server, maxPayload: 8 * 1024 });
 const left = (room) => room.ends ? Math.max(0, Math.round((room.ends - Date.now()) / 1000)) : ROUND;
 const send = (ws, msg) => { if (ws.readyState === 1) ws.send(JSON.stringify(msg)); };
 const others = (room, me, fn) => { for (const p of room.players.values()) if (p !== me) fn(p); };
+function tell(name, team, code) {
+  const now = Date.now();
+  if (!HOOK || now - (recent.get(name) || 0) < 5 * 60 * 1000) return;
+  if (recent.size > 1000) recent.clear();
+  recent.set(name, now);
+  const online = [...rooms].reduce((n, r) => n + r.players.size, 0);
+  const side = team === 2 ? 'Cartel' : 'Military';
+  const content = `**${name}** joined DREADFULL (${side}${code ? ', private match' : ''}). Players online: ${online}`;
+  fetch(HOOK, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content, allowed_mentions: { parse: [] } }) }).catch(() => {});
+}
 const card = (p) => ({ id: p.id, name: p.name, team: p.team, level: p.level });
 const clean = (s, n) => String(s || '').replace(/[^A-Za-z0-9 _-]/g, '').trim().slice(0, n);
 
@@ -73,6 +92,9 @@ function join(ws, hello) {
     peers: [...room.players.values()].map(card) });
   room.players.set(me.id, me);
   others(room, me, (p) => send(p.ws, { t: 'join', ...card(me) }));
+  tell(name, team, room.code);
+  joins.push({ n: ++joinSeq, name, team: team === 2 ? 'Cartel' : 'Military' });
+  if (joins.length > 50) joins.shift();
 }
 
 function text(ws, msg) {
