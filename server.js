@@ -14,7 +14,26 @@ const joins = [];           // the last 50 players to join, for the desktop aler
 let joinSeq = Date.now();   // keeps counting up even after a restart
 let nextId = 1;
 
+// this month's faction war. A free server forgets when it restarts, so each game
+// remembers the biggest count it has seen and hands it back when it connects.
+const thisMonth = () => new Date().toISOString().slice(0, 7);
+let faction = { month: thisMonth(), c: 0, m: 0 };
+function war() {
+  if (faction.month !== thisMonth()) faction = { month: thisMonth(), c: 0, m: 0 };
+  return faction;
+}
+function winPoint(team) { war()[team === 2 ? 'c' : 'm']++; }
+function restore(seen) {
+  const now = war();
+  if (!seen || seen.month !== now.month) return;
+  for (const k of ['c', 'm']) now[k] = Math.max(now[k], Math.min(1000000, Math.floor(Number(seen[k])) || 0));
+}
+
 const server = http.createServer((req, res) => {
+  if (req.url.split('?')[0] === '/faction') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(war()));
+  }
   if (req.url.split('?')[0] === '/joins') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify(joins));
@@ -88,6 +107,7 @@ function join(ws, hello) {
     lastDeath: 0, seen: 0,
   };
   ws.player = me;
+  restore(hello.faction);
   send(ws, { t: 'welcome', id: me.id, name, code: room.code, bots: true, host: room.host, map: room.map, left: left(room), score: room.score,
     peers: [...room.players.values()].map(card) });
   room.players.set(me.id, me);
@@ -117,12 +137,13 @@ function text(ws, msg) {
       me.lastDeath = Date.now();
       const killer = room.players.get(msg.by);
       const side = TEAMS.includes(msg.bt) ? msg.bt : killer && killer.team;   // bt: a bot did it
-      if (TEAMS.includes(side) && side !== me.team) room.score[side]++;
-      for (const p of room.players.values()) send(p.ws, { ...msg, score: room.score });
+      if (TEAMS.includes(side) && side !== me.team) { room.score[side]++; winPoint(side); }
+      for (const p of room.players.values()) send(p.ws, { ...msg, score: room.score, faction: war() });
     } else if (msg.e === 'bkill') {               // a bot died, or a bot killed a bot
       if (me.id !== room.host || !TEAMS.includes(msg.team)) return;
       room.score[msg.team]++;
-      for (const p of room.players.values()) send(p.ws, { ...msg, score: room.score });
+      winPoint(msg.team);
+      for (const p of room.players.values()) send(p.ws, { ...msg, score: room.score, faction: war() });
     } else others(room, me, (p) => send(p.ws, msg));
   }
 }
