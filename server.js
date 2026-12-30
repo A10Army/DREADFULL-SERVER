@@ -29,10 +29,24 @@ function restore(seen) {
   for (const k of ['c', 'm']) now[k] = Math.max(now[k], Math.min(1000000, Math.floor(Number(seen[k])) || 0));
 }
 
+// the all time scoreboard, one line per headset. Like the faction war it is handed back
+// by the games after a restart; the biggest numbers seen win.
+const ever = new Map();
+const whole = (v) => Math.max(0, Math.min(1000000, Math.floor(Number(v)) || 0));
+function record(p, name, team) {
+  if (!p || !/^[a-f0-9]{8,32}$/.test(p.uid)) return;
+  const nm = clean(name, 15);
+  if (!nm || (!ever.has(p.uid) && ever.size >= 2000)) return;
+  const old = ever.get(p.uid) || { k: 0, d: 0 };
+  ever.set(p.uid, { uid: p.uid, name: nm, team: TEAMS.includes(team) ? team : TEAMS[0],
+    k: Math.max(old.k, whole(p.k)), d: Math.max(old.d, whole(p.d)) });
+}
+const top = () => [...ever.values()].sort((a, b) => b.k - a.k || a.d - b.d).slice(0, 20);
+
 const server = http.createServer((req, res) => {
   if (req.url.split('?')[0] === '/faction') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify(war()));
+    return res.end(JSON.stringify({ ...war(), top: top() }));
   }
   if (req.url.split('?')[0] === '/joins') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -108,6 +122,9 @@ function join(ws, hello) {
   };
   ws.player = me;
   restore(hello.faction);
+  if (Array.isArray(hello.top))   // what this game remembers; never overwrites a name we already have
+    for (const p of hello.top.slice(0, 20)) if (p) record(p, ever.has(p.uid) ? ever.get(p.uid).name : p.name, p.team);
+  record(hello.me, name, team);
   send(ws, { t: 'welcome', id: me.id, name, code: room.code, bots: true, host: room.host, map: room.map, left: left(room), score: room.score,
     peers: [...room.players.values()].map(card) });
   room.players.set(me.id, me);
@@ -129,6 +146,7 @@ function text(ws, msg) {
     send(ws, { t: 'map', map: room.map, left: left(room), score: room.score });
   } else if (msg.t === 'ev') {
     msg.from = me.id;
+    if (msg.e === 'stats') return record(msg, me.name, me.team);
     if (msg.e === 'hit' || msg.e === 'bhit') {   // only the one concerned needs to hear it
       const p = room.players.get(msg.to);
       if (p) send(p.ws, msg);
