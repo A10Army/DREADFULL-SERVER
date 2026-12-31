@@ -1,5 +1,6 @@
 // DREADFULL relay server. It only passes messages between players and keeps the score and clock.
 const http = require('http');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const VERSION = 1;          // must match the game
@@ -7,9 +8,82 @@ const TEAMS = [2, 3];       // cartel and military
 const TEAM_SIZE = 10;       // players a side
 const ROUND = 20 * 60;      // seconds
 const MAX_PLAYERS = 60;     // whole server
+const OWNERS = ['80b67e0e7dba0ba0'];   // these headsets get OWNER over their head
 const HOOK = process.env.DISCORD_WEBHOOK || '';   // set this on Render, never in the code
 const recent = new Map();   // name -> last time you were told, so reconnects don't spam you
 const rooms = new Set();
+
+// ---------------- owner controls
+// Only the private owner copy of the game holds the key; this is its fingerprint, which is safe
+// to show. The ID alone is not enough, as the scoreboard shows it.
+const KEY_HASH = 'fdaecc6b218b9d87d0b04f3459b531258f3ba0cfb205594634f123a25d80dede';
+const FOREVER = 8640000000000000;
+const bans = new Map();    // key -> { key, name, ip, until }
+const kicked = new Map();  // key -> a kicked player may come back after this
+const online = () => [...rooms].flatMap((r) => [...r.players.values()]);
+const digest = (s) => crypto.createHash('sha256').update(String(s)).digest();
+const hide = (ip) => digest('dreadfull' + ip).toString('hex').slice(0, 16);   // never keep or send real addresses
+
+function proves(uid, secret) {
+  if (!OWNERS.includes(uid) || typeof secret !== 'string' || !secret) return false;
+  return crypto.timingSafeEqual(digest(secret), Buffer.from(KEY_HASH, 'hex'));
+}
+function banFor(key, ip) {
+  for (const b of bans.values()) {
+    if (b.until <= Date.now()) { bans.delete(b.key); continue; }
+    if (b.key === key || b.ip === ip) return b;
+  }
+  return null;
+}
+function lasts(until) {
+  if (until >= FOREVER) return 'BANNED FOR GOOD';
+  const m = Math.max(1, Math.ceil((until - Date.now()) / 60000));
+  return 'BANNED: ' + (m < 120 ? m + ' MINUTES' : m < 2880 ? Math.ceil(m / 60) + ' HOURS' : Math.ceil(m / 1440) + ' DAYS') + ' LEFT';
+}
+function throwOut(p, why) {
+  send(p.ws, { t: 'no', why });
+  p.ws.close();
+}
+function sweep() {
+  for (const p of online()) {
+    const b = !p.admin && banFor(p.key, p.ip);
+    if (b) throwOut(p, lasts(b.until));
+  }
+}
+function report(me, why) {
+  sweep();
+  send(me.ws, { t: 'admin', ok: me.admin, why: why || '', title: me.owner,
+    players: online().filter((p) => p !== me && p.ws.readyState === 1).map((p) => ({ id: p.id, name: p.name, team: p.team })),
+    bans: [...bans.values()].filter((b) => b.until > Date.now()) });
+}
+function setTitle(me, on) {
+  me.owner = on;
+  for (const p of me.room.players.values()) if (p !== me) send(p.ws, { t: 'owner', id: me.id, on });
+}
+function admin(me, msg) {
+  if (!me.admin) return;
+  if (msg.cmd === 'title') setTitle(me, !!msg.on);
+  if (msg.cmd === 'restore') {   // the owner's headset remembers bans over restarts
+    for (const b of Array.isArray(msg.bans) ? msg.bans.slice(0, 200) : []) {
+      if (!b || typeof b.key !== 'string' || !(Number(b.until) > Date.now()) || bans.has(b.key)) continue;
+      bans.set(b.key, { key: b.key.slice(0, 40), name: clean(b.name, 15), ip: String(b.ip || '').slice(0, 16), until: Math.min(FOREVER, Number(b.until)) });
+    }
+  }
+  const p = online().find((q) => q.id === msg.id && q !== me && !q.admin);
+  if (p && msg.cmd === 'kick') {
+    kicked.set(p.key, Date.now() + 60 * 1000);
+    throwOut(p, 'YOU WERE KICKED');
+  }
+  if (p && msg.cmd === 'ban') {
+    const secs = Math.floor(Number(msg.secs));
+    if (secs >= 0) {
+      bans.set(p.key, { key: p.key, name: p.name, ip: p.ip, until: secs === 0 ? FOREVER : Math.min(FOREVER, Date.now() + secs * 1000) });
+      throwOut(p, lasts(bans.get(p.key).until));
+    }
+  }
+  if (msg.cmd === 'unban') bans.delete(String(msg.key));
+  report(me);
+}
 const joins = [];           // the last 50 players to join, for the desktop alerts
 let joinSeq = Date.now();   // keeps counting up even after a restart
 let nextId = 1;
@@ -72,7 +146,7 @@ function tell(name, team, code) {
   fetch(HOOK, { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ content, allowed_mentions: { parse: [] } }) }).catch(() => {});
 }
-const card = (p) => ({ id: p.id, name: p.name, team: p.team, level: p.level });
+const card = (p) => ({ id: p.id, name: p.name, team: p.team, level: p.level, owner: p.owner });
 const clean = (s, n) => String(s || '').replace(/[^A-Za-z0-9 _-]/g, '').trim().slice(0, n);
 
 // code '' is the public match; a number is a private one that only the same number reaches.
@@ -108,6 +182,14 @@ function join(ws, hello) {
   if ([...rooms].reduce((n, r) => n + r.players.size, 0) >= MAX_PLAYERS)
     return send(ws, { t: 'no', why: 'SERVER FULL' }), ws.close();
   const team = TEAMS.includes(hello.team) ? hello.team : TEAMS[0];
+  const uid = String(hello.uid || (hello.me && hello.me.uid) || '').slice(0, 32);
+  const key = uid || 'ip:' + ws.ip;
+  const boss = proves(uid, hello.key);
+  if (!boss) {
+    const b = banFor(key, ws.ip);
+    if (b) return send(ws, { t: 'no', why: lasts(b.until) }), ws.close();
+    if ((kicked.get(key) || 0) > Date.now()) return send(ws, { t: 'no', why: 'YOU WERE KICKED. WAIT A MINUTE' }), ws.close();
+  }
   const room = findRoom(String(hello.code || '').replace(/\D/g, '').slice(0, 6), team);
   if (!room) return send(ws, { t: 'no', why: 'THAT TEAM IS FULL' }), ws.close();
   const taken = new Set([...room.players.values()].map((p) => p.name.toLowerCase()));
@@ -119,13 +201,14 @@ function join(ws, hello) {
     team,
     level: Math.min(50, Math.max(1, hello.level | 0)),
     lastDeath: 0, seen: 0,
+    uid, key, ip: ws.ip, admin: boss, owner: boss && hello.title !== false,
   };
   ws.player = me;
   restore(hello.faction);
   if (Array.isArray(hello.top))   // what this game remembers; never overwrites a name we already have
     for (const p of hello.top.slice(0, 20)) if (p) record(p, ever.has(p.uid) ? ever.get(p.uid).name : p.name, p.team);
   record(hello.me, name, team);
-  send(ws, { t: 'welcome', id: me.id, name, code: room.code, bots: true, host: room.host, map: room.map, left: left(room), score: room.score,
+  send(ws, { t: 'welcome', admin: boss, id: me.id, name, code: room.code, bots: true, host: room.host, map: room.map, left: left(room), score: room.score,
     peers: [...room.players.values()].map(card) });
   room.players.set(me.id, me);
   others(room, me, (p) => send(p.ws, { t: 'join', ...card(me) }));
@@ -138,6 +221,7 @@ function text(ws, msg) {
   const me = ws.player;
   if (!me) { if (msg.t === 'hello') join(ws, msg); return; }
   const room = me.room;
+  if (msg.t === 'admin') return admin(me, msg);
   if (msg.t === 'map') {
     if (!room.map && ['SAVANNAH', 'PLAINS'].includes(msg.map)) {
       room.map = msg.map;
@@ -184,7 +268,9 @@ function binary(ws, data) {
   });
 }
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
+  const h = (req && req.headers) || {};
+  ws.ip = hide(h['cf-connecting-ip'] || h['true-client-ip'] || String(h['x-forwarded-for'] || '').split(',')[0].trim() || (req && req.socket.remoteAddress) || '');
   ws.alive = true;
   ws.count = 0;
   ws.on('pong', () => { ws.alive = true; });
